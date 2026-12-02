@@ -2,6 +2,7 @@ name: Build Image
 
 on:
   push:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -44,27 +45,14 @@ jobs:
       - name: Compute source hashes
         id: hashes
         run: |
-          content_sha=$(git rev-parse HEAD)
           site_sha=$(git -C site rev-parse HEAD)
-          content_short=${content_sha:0:7}
           site_short=${site_sha:0:7}
 
           {
-            echo "content_sha=$content_sha"
             echo "site_sha=$site_sha"
-            echo "content_short_sha=$content_short"
             echo "site_short_sha=$site_short"
-            echo "combined_tag=site-${site_short}_content-${content_short}"
+            echo "image_tag=site-${site_short}"
           } >> "$GITHUB_OUTPUT"
-
-      - name: Prepare website build context
-        run: |
-          rm -rf site/content
-          mkdir -p site/content
-          tar \
-            --exclude='./.git' \
-            --exclude='./site' \
-            -cf - . | tar -C site/content -xf -
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -79,11 +67,10 @@ jobs:
         with:
           images: ${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=${{ steps.hashes.outputs.combined_tag }}
+            type=raw,value=${{ steps.hashes.outputs.image_tag }}
             type=raw,value=latest,enable={{is_default_branch}}
           labels: |
-            org.opencontainers.image.revision=${{ steps.hashes.outputs.content_sha }}
-            io.sealos.content-revision=${{ steps.hashes.outputs.content_sha }}
+            org.opencontainers.image.revision=${{ steps.hashes.outputs.site_sha }}
             io.sealos.site-revision=${{ steps.hashes.outputs.site_sha }}
 
       - name: Build and push Docker image
