@@ -4,6 +4,21 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      site_ref:
+        description: 'Website branch, tag, or commit to build (default: v1)'
+        required: false
+        default: v1
+        type: string
+      image_tag:
+        description: 'Optional image tag (default: site-<source sha7>)'
+        required: false
+        type: string
+      update_latest:
+        description: 'Also update latest (default: false for manual builds)'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -37,21 +52,36 @@ jobs:
       - name: Checkout website repository
         env:
           SITE_REPO_TOKEN: ${{ secrets.SITE_REPO_TOKEN }}
+          SITE_REF: ${{ inputs.site_ref || 'v1' }}
         run: |
           auth=$(printf 'x-access-token:%s' "$SITE_REPO_TOKEN" | base64 -w0)
           echo "::add-mask::$auth"
-          git -c http.extraHeader="Authorization: Basic $auth" clone --depth=1 --branch v1 "$SITE_REPO_URL" site
+          if [[ ! "$SITE_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "Invalid website ref: $SITE_REF" >&2
+            exit 1
+          fi
+          git init site
+          git -C site remote add origin "$SITE_REPO_URL"
+          git -C site -c http.extraHeader="Authorization: Basic $auth" fetch --depth=1 origin "$SITE_REF"
+          git -C site switch --detach FETCH_HEAD
 
       - name: Compute source hashes
         id: hashes
+        env:
+          IMAGE_TAG_INPUT: ${{ inputs.image_tag }}
         run: |
           site_sha=$(git -C site rev-parse HEAD)
           site_short=${site_sha:0:7}
+          image_tag=${IMAGE_TAG_INPUT:-site-${site_short}}
+          if [[ ! "$image_tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "Invalid image tag: $image_tag" >&2
+            exit 1
+          fi
 
           {
             echo "site_sha=$site_sha"
             echo "site_short_sha=$site_short"
-            echo "image_tag=site-${site_short}"
+            echo "image_tag=$image_tag"
           } >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
@@ -68,7 +98,7 @@ jobs:
           images: ${{ env.IMAGE_NAME }}
           tags: |
             type=raw,value=${{ steps.hashes.outputs.image_tag }}
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ inputs.update_latest || github.event_name == 'push' }}
           labels: |
             org.opencontainers.image.revision=${{ steps.hashes.outputs.site_sha }}
             io.sealos.site-revision=${{ steps.hashes.outputs.site_sha }}
