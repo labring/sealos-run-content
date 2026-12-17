@@ -1,27 +1,36 @@
-name: Build Image
+name: Build and Deploy Site
 
 on:
   push:
     branches: [main]
+  schedule:
+    # Reconcile website v1 every 15 minutes; deploy only CI-green revisions.
+    - cron: '*/15 * * * *'
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: site-production-release
+  cancel-in-progress: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   SITE_REPO_URL: ${{ vars.SITE_REPO_URL }}
+  SITE_REPO: labring/sealos.run
   IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/sealos.run
 
 jobs:
-  build:
-    name: Build and push image
+  release:
+    name: Build and deploy site
     runs-on: ubuntu-latest
     environment: ci
     permissions:
       contents: read
       packages: write
+    outputs:
+      site_sha: ${{ steps.hashes.outputs.site_sha }}
+      image_tag: ${{ steps.hashes.outputs.image_tag }}
+      image_full: ${{ steps.hashes.outputs.image_full }}
+      should_deploy: ${{ steps.ci.outputs.should_deploy }}
 
     steps:
       - name: Checkout content repository
@@ -31,6 +40,28 @@ jobs:
         run: |
           if [ -z "$SITE_REPO_URL" ]; then
             echo "SITE_REPO_URL is not configured in the ci environment." >&2
+            exit 1
+          fi
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: 'v1.28.9'
+
+      - name: Configure deployment credentials
+        env:
+          SITE_KUBECONFIG: ${{ secrets.SITE_KUBECONFIG }}
+        run: |
+          if [ -z "$SITE_KUBECONFIG" ]; then
+            echo "SITE_KUBECONFIG is not configured in the ci environment." >&2
+            exit 1
+          fi
+          install -m 600 /dev/null "$RUNNER_TEMP/kubeconfig"
+          printf '%s' "$SITE_KUBECONFIG" > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+          kube_server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+          if ! curl -fsS --max-time 15 -o /dev/null "$kube_server/version" 2>/dev/null; then
+            echo "Kubernetes API server is not reachable from this runner." >&2
             exit 1
           fi
 
@@ -47,14 +78,53 @@ jobs:
         run: |
           site_sha=$(git -C site rev-parse HEAD)
           site_short=${site_sha:0:7}
+          image_tag="site-${site_short}"
 
           {
             echo "site_sha=$site_sha"
             echo "site_short_sha=$site_short"
-            echo "image_tag=site-${site_short}"
+            echo "image_tag=$image_tag"
+            echo "image_full=$IMAGE_NAME:$image_tag"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Check whether deployment is current
+        id: current
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SITE_SHA: ${{ steps.hashes.outputs.site_sha }}
+          IMAGE_FULL: ${{ steps.hashes.outputs.image_full }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            node site/scripts/deploy-production.mjs --check-only --force --site-sha "$SITE_SHA" --image "$IMAGE_FULL"
+          else
+            node site/scripts/deploy-production.mjs --check-only --site-sha "$SITE_SHA" --image "$IMAGE_FULL"
+          fi
+
+      # Later steps use this step's output so a pending CI run can still skip the release.
+      - name: Verify website CI passed
+        id: ci
+        if: steps.current.outputs.should_deploy == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SITE_REPO_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          SITE_SHA: ${{ steps.hashes.outputs.site_sha }}
+        run: |
+          ci_conclusion=$(gh api "repos/$SITE_REPO/actions/runs?head_sha=$SITE_SHA&status=completed&per_page=100" |
+            jq -r --arg sha "$SITE_SHA" '[.workflow_runs[] | select(.head_sha == $sha and .name == "CI")] | sort_by(.run_number) | last | .conclusion // empty')
+          if [ "$ci_conclusion" = "success" ]; then
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            echo "Website CI is not green yet; skipping this schedule tick."
+            exit 0
+          fi
+          echo "::error::Website CI has not passed for $SITE_SHA (latest: ${ci_conclusion:-none})."
+          exit 1
+
       - name: Log in to GHCR
+        if: steps.ci.outputs.should_deploy == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -62,6 +132,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract Docker metadata
+        if: steps.current.outputs.should_deploy == 'true'
         id: meta
         uses: docker/metadata-action@v5
         with:
@@ -74,6 +145,7 @@ jobs:
             io.sealos.site-revision=${{ steps.hashes.outputs.site_sha }}
 
       - name: Build and push Docker image
+        if: steps.ci.outputs.should_deploy == 'true'
         uses: docker/build-push-action@v6
         with:
           context: site
@@ -83,3 +155,15 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Deploy to production
+        if: steps.ci.outputs.should_deploy == 'true'
+        env:
+          SITE_SHA: ${{ steps.hashes.outputs.site_sha }}
+          IMAGE_FULL: ${{ steps.hashes.outputs.image_full }}
+        run: |
+          node site/scripts/deploy-production.mjs --site-sha "$SITE_SHA" --image "$IMAGE_FULL"
+
+      - name: Remove deployment backups
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/sealos-run-prod-deploy"
