@@ -13,7 +13,7 @@ concurrency:
 jobs:
   sync:
     name: Sync templates and open PR
-    runs-on: ubuntu-latest
+    runs-on: namespace-profile-sealos-apps-amd64
     permissions:
       contents: write
       pull-requests: write
