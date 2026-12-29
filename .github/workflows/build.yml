@@ -4,10 +4,13 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    # Poll sealos.run v1 every 15 minutes for auto-sync commits that lack a built image.
+    - cron: '*/15 * * * *'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -42,8 +45,53 @@ jobs:
           echo "::add-mask::$auth"
           git -c http.extraHeader="Authorization: Basic $auth" clone --depth=1 --branch v1 "$SITE_REPO_URL" site
 
+      - name: Setup Node.js
+        if: github.event_name == 'schedule'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Decide whether to build
+        id: build_decision
+        env:
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_EVENT_NAME}" != "schedule" ]; then
+            echo "Event ${GITHUB_EVENT_NAME}: forcing build."
+            exit 0
+          fi
+
+          site_sha=$(git -C site rev-parse HEAD)
+          image_tag="site-${site_sha:0:7}"
+
+          set +e
+          status_out=$(node site/scripts/site-image-status.mjs "$IMAGE_NAME" "$image_tag" "$site_sha" 2>&1)
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ]; then
+            echo "GHCR status check failed: $status_out" >&2
+            exit 1
+          fi
+          if [ "$rc" -eq 0 ]; then
+            echo "Image $image_tag already exists for $site_sha; skipping scheduled build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          subject=$(git -C site log -1 --format=%s)
+          if [ "$subject" = "chore: sync templates" ] || [ "$subject" = "chore: sync github metadata" ]; then
+            echo "Auto-sync commit ($subject) needs image $image_tag; scheduling build."
+            exit 0
+          fi
+
+          echo "HEAD $site_sha is not an auto-sync commit ($subject); skipping scheduled build."
+          echo "should_build=false" >> "$GITHUB_OUTPUT"
+
       - name: Compute source hashes
         id: hashes
+        if: steps.build_decision.outputs.should_build == 'true'
         run: |
           site_sha=$(git -C site rev-parse HEAD)
           site_short=${site_sha:0:7}
@@ -55,8 +103,10 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
+        if: steps.build_decision.outputs.should_build == 'true'
         uses: docker/setup-buildx-action@v3
       - name: Log in to GHCR
+        if: steps.build_decision.outputs.should_build == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -65,6 +115,7 @@ jobs:
 
       - name: Extract Docker metadata
         id: meta
+        if: steps.build_decision.outputs.should_build == 'true'
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE_NAME }}
@@ -76,6 +127,7 @@ jobs:
             io.sealos.site-revision=${{ steps.hashes.outputs.site_sha }}
 
       - name: Build and push Docker image
+        if: steps.build_decision.outputs.should_build == 'true'
         uses: docker/build-push-action@v6
         with:
           context: site
